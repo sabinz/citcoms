@@ -512,6 +512,217 @@ def preflight_check( control_d, cwd ):
 #====================================================================
 #====================================================================
 #====================================================================
+MISSING_REPORT_FILENAME = 'missing_inputs_report.txt'
+
+MISSING_BANNER = r"""
+  ####  ####   ###  #####  ###   ####   ###   #
+ #      #   #   #     #     #   #      #   #  #
+ #      ####    #     #     #   #      #####  #
+ #      #  #    #     #     #   #      #   #  #
+  ####  #   #  ###    #    ###   ####  #   #  #####
+
+ #   #  ###   ####   ####  ###  #   #   ####
+ ## ##   #   #      #       #   ##  #  #
+ # # #   #    ###    ###    #   # # #  #  ##
+ #   #   #       #      #   #   #  ##  #   #
+ #   #  ###  ####   ####   ###  #   #   ####
+
+ #####  ###  #      #####   ####
+ #       #   #      #      #
+ ####    #   #      ####    ###
+ #       #   #      #          #
+ #      ###  #####  #####  ####
+"""
+
+#====================================================================
+#====================================================================
+#====================================================================
+def find_missing_inputs( control_d, cwd, age_loop, ic_requested, overwrite ):
+    """Check that every input file each requested age will read is
+    present, without running or modifying anything.  Mirrors the paths
+    built by make_history_for_age.py.
+
+    Returns (missing, optional), each a dictionary of
+    { (description, path) : [affected ages] }.  'optional' files are
+    ones make_history_for_age.py carries on without."""
+
+    missing, optional = {}, {}
+
+    if not age_loop:
+        return missing, optional
+
+    geoframe_d = Core_Util.parse_general_key_equal_value_linetype_file(
+        os.path.join( cwd, 'geodynamic_framework_defaults.conf' ) )
+    pid_d = None
+
+    def resolve( path, age ):
+        # workers run inside cwd/<age>, so relative paths start there
+        return os.path.normpath( os.path.join( cwd, str(age), path ) )
+
+    def framework_path( key, age ):
+        if key not in geoframe_d:
+            missing.setdefault( ('setting not in geodynamic_framework_defaults.conf', key), [] ).append( age )
+            return None
+        return geoframe_d[key]
+
+    def require( label, path, age, found=None ):
+        if not os.path.isfile( path ):
+            (missing if found is None else found).setdefault( (label, path), [] ).append( age )
+
+    def require_grid( label, dir_key, prefix_key, age ):
+        grid_dir = framework_path( dir_key, age )
+        prefix = framework_path( prefix_key, age )
+        if grid_dir is None or prefix is None:
+            return
+        path = resolve( '%s/%s%s.grd' % (grid_dir, prefix, age), age )
+        # make_history_for_age.py falls back to netCDF (.nc)
+        if not os.path.isfile( os.path.splitext( path )[0] + '.nc' ):
+            require( label + ' (.grd or .nc)', path, age )
+
+    for age in age_loop:
+        is_ic = ic_requested and age == age_loop[0]
+
+        # finished ages are skipped when resuming, so need no inputs
+        if (control_d['job'] == 'smp' and not overwrite
+                and expected_outputs_present( control_d, age, is_ic )):
+            continue
+
+        # CitcomS coordinate file (first processor), from 'coord_dir'
+        # or else the pid file's 'datadir'
+        if pid_d is None:
+            pid_d = Core_Util.parse_configuration_file( control_d['pid_file'] )
+        datafile = pid_d.get('datafile')
+        datadir = str( pid_d.get('datadir', '') )
+        if datafile:
+            coord = resolve( '%s/%s.coord.0' % (control_d.get('coord_dir',''), datafile), age )
+            fallback = resolve( '%s/%s.coord.0' % (datadir.replace('%RANK','0'), datafile), age )
+            if not os.path.isfile( fallback ):
+                require( 'CitcomS coordinate file', coord, age )
+        else:
+            missing.setdefault( ("'datafile' not set in pid file", control_d['pid_file']), [] ).append( age )
+
+        if control_d.get('SYNTHETIC'):
+            continue
+
+        require_grid( 'age grid, no mask',
+                      'age_grid_no_mask_dir', 'age_grid_no_mask_prefix', age )
+        if control_d.get('CONTINENTAL_TYPES'):
+            require_grid( 'age grid, with continents',
+                          'age_grid_cont_dir', 'age_grid_cont_prefix', age )
+        else:
+            require_grid( 'age grid, masked',
+                          'age_grid_mask_dir', 'age_grid_mask_prefix', age )
+
+        line_dir = framework_path( 'gplates_line_dir', age )
+        if line_dir is not None:
+            require( 'subduction boundaries', resolve(
+                '%s/topology_subduction_boundaries_%0.2fMa.xy' % (line_dir, age), age ), age )
+            # the left/right polarity files are only drawn on the summary
+            # plots, but a failed GMT command there still kills the age
+            plots = control_d.get('PLOT_SUMMARY_POSTSCRIPT') and (
+                control_d.get('OUTPUT_TEMP') or
+                (is_ic and (control_d.get('OUTPUT_TEMP_IC')
+                            or control_d.get('OUTPUT_TRAC_IC'))) )
+            if plots:
+                for side in ('sL', 'sR'):
+                    require( 'subduction boundaries, %s (for summary plots)' % side, resolve(
+                        '%s/topology_subduction_boundaries_%s_%0.2fMa.xy' % (line_dir, side, age),
+                        age ), age )
+            if control_d.get('FLAT_SLAB'):
+                for name in ('topology_slab_polygons', 'topology_slab_edges_leading'):
+                    require( 'flat slab file (flat slab is turned OFF without it)', resolve(
+                        '%s/%s_%0.2fMa.xy' % (line_dir, name, age), age ), age, optional )
+
+        if control_d.get('OUTPUT_IVEL'):
+            velo_dir = framework_path( 'gplates_velo_grid_dir', age )
+            if velo_dir is not None:
+                for comp in ('vx', 'vy'):
+                    require( 'velocity grid', resolve(
+                        '%s/gplates_%s.0.%s.grd' % (velo_dir, comp, age), age ), age )
+
+        lith_needs = control_d.get('OUTPUT_LITH_AGE') and control_d.get('NO_ASSIM')
+        trac_needs = (is_ic and control_d.get('OUTPUT_TRAC_IC')
+                      and control_d.get('CONTINENTAL_TYPES')
+                      and control_d.get('TRACER_NO_ASSIM'))
+        if lith_needs or trac_needs:
+            no_ass_dir = framework_path( 'no_ass_dir', age )
+            if no_ass_dir is not None:
+                require( 'no-assimilation polygons', resolve(
+                    '%s/topology_network_polygons_%s.00Ma.xy' % (no_ass_dir, age), age ), age )
+
+    return missing, optional
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def format_missing_report( found, max_files=5 ):
+    """Summarise a find_missing_inputs() dictionary by kind of file.
+    'max_files' limits the files listed per kind (None lists all)."""
+
+    by_label = {}
+    for (label, path), ages in found.items():
+        by_label.setdefault( label, [] ).append( (path, ages) )
+
+    lines = []
+    for label, entries in by_label.items():
+        ages = sorted( set( a for _, aa in entries for a in aa ), reverse=True )
+        lines.append( '%s: %d missing, affecting %d age(s), %s to %s Ma' %
+                      (label, len(entries), len(ages), ages[0], ages[-1]) )
+        for path, _ in entries[:max_files]:
+            lines.append( '    ' + path )
+        if max_files is not None and len(entries) > max_files:
+            lines.append( '    ... and %d more' % (len(entries) - max_files) )
+    return '\n'.join( lines )
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def confirm_missing_inputs( missing, optional, cwd ):
+    """Report missing input files and, if any are required, ask before
+    going on.  Returns True to proceed.  With no terminal to answer
+    from (nohup with redirected input, batch jobs) the answer is no."""
+
+    if not missing and not optional:
+        print( now(), 'input file check passed' )
+        return True
+
+    report_path = os.path.join( cwd, MISSING_REPORT_FILENAME )
+    with open( report_path, 'w' ) as f:
+        for title, found in (('REQUIRED', missing), ('OPTIONAL', optional)):
+            if found:
+                f.write( '%s\n%s\n\n' % (title, format_missing_report( found, None )) )
+
+    if optional:
+        print( now(), 'WARNING: optional input files are missing:' )
+        print( format_missing_report( optional ) )
+
+    if not missing:
+        print( now(), 'full list:', report_path )
+        return True
+
+    print( MISSING_BANNER )
+    print( format_missing_report( missing ) )
+    print( now(), 'full list:', report_path )
+    print( now(), 'ages with missing files will FAIL (if the initial-condition '
+                  'age fails, the whole run stops)' )
+
+    if not sys.stdin.isatty():
+        print( now(), 'CRITICAL: no terminal to confirm on - aborting' )
+        return False
+
+    try:
+        answer = input( 'Do you wish to proceed? [y/N] ' )
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer.strip().lower() in ('y', 'yes')
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
 def main():
     '''Main sequence of script actions.'''
 
@@ -568,6 +779,13 @@ def main():
             print( now(), ' -', p )
         sys.exit(1)
 
+    # check every age's input files before any processing starts
+    ic_requested = bool( control_d.get('OUTPUT_TEMP_IC') or control_d.get('OUTPUT_TRAC_IC') )
+    missing, optional = find_missing_inputs( control_d, os.getcwd(), age_loop,
+                                             ic_requested, overwrite_existing )
+    if not confirm_missing_inputs( missing, optional, os.getcwd() ):
+        sys.exit(1)
+
     # smp and serial branch
     if (job=='smp'):
         serial = control_d['serial']
@@ -618,7 +836,6 @@ def main():
         # of a broken initial condition.
         # With no IC requested, every age (oldest included) goes
         # straight into the parallel pool below.
-        ic_requested = bool( control_d.get('OUTPUT_TEMP_IC') or control_d.get('OUTPUT_TRAC_IC') )
         remaining_ages = age_loop
         if ic_requested and oldest_age is not None:
             print( now(), 'processing initial-condition age %s on its own first...' % oldest_age )
