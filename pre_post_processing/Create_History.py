@@ -138,18 +138,23 @@ def format_duration( seconds ):
 #====================================================================
 #====================================================================
 #====================================================================
-def tail_log_line( log_path ):
-    '''Best-effort read of the last non-empty line of a per-age log -
-    used to surface live progress (e.g. during the initial-condition
-    heartbeat) instead of a bare "still running" ping. Returns '' if
-    the file doesn't exist yet, is empty, or can't be read (e.g. the
-    subprocess hasn't created it yet).'''
+def latest_progress( log_path, tail_bytes=65536 ):
+    '''Best-effort read of the newest INFO message in a per-age log
+    (e.g. 'znode 32/65'), skipping the far more frequent DEBUG GMT
+    commands.  Only the end of the file is read, since these logs grow
+    large.  Returns '' if there is nothing to show yet.'''
     try:
-        with open( log_path ) as f:
-            lines = [ line.rstrip() for line in f if line.strip() ]
-        return lines[-1] if lines else ''
+        with open( log_path, 'rb' ) as f:
+            f.seek( 0, os.SEEK_END )
+            f.seek( max( 0, f.tell() - tail_bytes ) )
+            lines = f.read().decode( errors='replace' ).splitlines()
     except (IOError, OSError):
         return ''
+    for line in reversed( lines ):
+        level, _, message = line.partition( ' INFO ' )
+        if message:
+            return message.strip()
+    return ''
 #end function
 
 #====================================================================
@@ -157,7 +162,7 @@ def tail_log_line( log_path ):
 #====================================================================
 def print_status_block( in_flight, progress_lock, results, total, start_time ):
     '''Print one snapshot of overall progress plus, for every age
-    currently in flight, its elapsed time and latest log line (e.g.
+    currently in flight, its latest progress message (e.g.
     'znode 32/65', 'track_grids_to_cap_list: grid 23/63') - so a long
     run shows not just how many ages are done, but what each of the
     currently-running ones is actually doing right now.'''
@@ -181,11 +186,13 @@ def print_status_block( in_flight, progress_lock, results, total, start_time ):
            (done, total, pct, failed_so_far, eta) )
     if snapshot:
         print( now(), 'currently processing %d age(s):' % len(snapshot) )
+        cells = []
         for age, (age_start, log_path) in snapshot:
-            last_line = tail_log_line( log_path )
-            print( now(), '  age %s (%s elapsed): %s' % (
-                age, format_duration( time.time() - age_start ),
-                last_line if last_line else 'starting...' ) )
+            # drop detail such as ' (depth=2541km)' to keep cells narrow
+            progress = latest_progress( log_path ).split( ' (' )[0]
+            cells.append( '%4s Ma: %-28.28s' % (age, progress or 'working...') )
+        for ii in range( 0, len(cells), 3 ):
+            print( now(), '  ' + ' '.join( cells[ii:ii+3] ).rstrip() )
     print( now(), '-' * 70 )
 #end function
 
@@ -809,7 +816,7 @@ def main():
         # so a long run shows what's actually happening instead of
         # going silent or showing a bare, uninformative bar.
         total_ages = len( age_loop )
-        status_interval = 20 # seconds
+        status_interval = 60 # seconds
         stop_status = Event()
         status_thread = Thread( target=status_reporter_loop,
                                  args=(in_flight, progress_lock, results, total_ages,
