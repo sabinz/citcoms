@@ -481,6 +481,33 @@ def report_summary( results, critical_log_path, warnings_log_path,
 #====================================================================
 #====================================================================
 #====================================================================
+def archive_old_logs( cwd ):
+    '''Rename the run-level logs left by a previous run to
+    '<name>-old-<YYYYMMDD_HHMMSS>.log', so that whatever
+    critical_errors.log and warnings_summary.log exist afterwards belong
+    to the current run only. The date is when the old log was last
+    written, i.e. it identifies the run that produced it.'''
+
+    for filename in (CRITICAL_LOG_FILENAME, WARNINGS_LOG_FILENAME):
+        path = os.path.join( cwd, filename )
+        if not os.path.isfile( path ):
+            continue
+        stem, ext = os.path.splitext( path )
+        stamp = datetime.datetime.fromtimestamp(
+                    os.path.getmtime( path ) ).strftime( '%Y%m%d_%H%M%S' )
+        old_path = '%s-old-%s%s' % (stem, stamp, ext)
+        # never overwrite an earlier archive
+        count = 1
+        while os.path.exists( old_path ):
+            old_path = '%s-old-%s_%d%s' % (stem, stamp, count, ext)
+            count += 1
+        os.rename( path, old_path )
+        print( now(), 'moved previous %s to %s' % (filename, os.path.basename( old_path )) )
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
 def preflight_check( control_d, cwd ):
     '''Validate the handful of things that, if wrong, would otherwise
     make every single worker fail identically (e.g. a bad pid_file
@@ -558,6 +585,10 @@ def main():
     config_path = os.path.abspath( config_filename )
 
     job = control_d['job']
+
+    # move aside the previous run's logs before anything can fail, so
+    # stale errors are never mistaken for this run's
+    archive_old_logs( os.getcwd() )
 
     # fail fast with one clear message rather than letting every
     # worker discover (and separately report) the same broken config
