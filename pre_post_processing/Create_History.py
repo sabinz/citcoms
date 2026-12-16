@@ -21,8 +21,8 @@
  processor OR the parallel infrastructure of CITerra.'''
 #=====================================================================
 #=====================================================================
-import datetime, glob, os, shlex, shutil, subprocess, sys, time, multiprocessing, traceback
-import Core_Util
+import datetime, glob, os, re, shlex, socket, shutil, subprocess, sys, time, multiprocessing, traceback
+import Core_Util, gadi_jobs
 from Core_Util import now
 from subprocess import PIPE, Popen
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -41,6 +41,15 @@ CRITICAL_LOG_FILENAME = 'critical_errors.log'
 # only, kept separate from CRITICAL_LOG_FILENAME so real failures are
 # never buried among routine GMT noise
 WARNINGS_LOG_FILENAME = 'warnings_summary.log'
+
+# set inside a gadi job: when the job's walltime runs out ('deadline',
+# seconds since the epoch) and how long completed ages took. An age is
+# not started unless the slowest age so far would still finish in time.
+RUN_GUARD = { 'deadline': None, 'durations': [] }
+
+# logged by make_history_for_age.py as its very last step
+SUCCESS_LINE = 'make_history_for_age.py completed successfully'
+
 #=====================================================================
 #=====================================================================
 #=====================================================================
@@ -59,6 +68,19 @@ working directory.  This file can then be modified by the user.
 standard out an example configuration control file.  The parameter 
 values in the example configuration_file.cfg file may need to be 
 edited or commented out depending on intended use.
+
+after a run:
+
+--only-failed: rerun only the ages listed in failed_ages.txt.
+--ages-file FILE: run only the ages listed in FILE (one per line).
+
+job = gadi only (NCI Gadi), from the run directory (see Readme-Gadi.txt):
+
+--status: progress, job ids and time left of the submitted jobs.
+--stop: cancel every job and stop the monitor.
+--monitor: resubmit jobs that run out of walltime and email status
+reports until the run is finished.
+--test-email: check that status emails can be sent.
 
 citation:
     Bower, D.J., M. Gurnis, and N. Flament (2015)
@@ -187,7 +209,7 @@ def print_status_block( in_flight, progress_lock, results, total, start_time ):
     if snapshot:
         print( now(), 'currently processing %d age(s):' % len(snapshot) )
         cells = []
-        for age, (age_start, log_path) in snapshot:
+        for age, (age_start, log_path, pid) in snapshot:
             # drop detail such as ' (depth=2541km)' to keep cells narrow
             progress = latest_progress( log_path ).split( ' (' )[0]
             cells.append( '%4s Ma: %-28.28s' % (age, progress or 'working...') )
@@ -199,8 +221,66 @@ def print_status_block( in_flight, progress_lock, results, total, start_time ):
 #====================================================================
 #====================================================================
 #====================================================================
+def age_finished_cleanly( log_path ):
+    '''False if the age's log shows it was started but never completed
+    (e.g. the job was killed partway): its output files may then be
+    incomplete, so it must be redone. An age with no log at all (output
+    from before logs were kept) counts as finished.'''
+    if not os.path.isfile( log_path ):
+        return True
+    try:
+        with open( log_path ) as f:
+            return any( SUCCESS_LINE in line for line in f )
+    except (IOError, OSError):
+        return False
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def age_time_estimate():
+    '''How long the next age may take: the slowest completed age plus a
+    quarter. Zero until an age has completed (the first ages always run).'''
+    durations = [ d for _, d in RUN_GUARD['durations'] ]
+    return 1.25 * max( durations ) if durations else 0
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def write_progress( path, part, nparts, age_loop, results, in_flight,
+                    progress_lock, finished=False, ic_failed=False ):
+    '''Snapshot of a gadi job, read by 'Create_History.py --status' and
+    the monitor (see gadi_jobs.py).'''
+    with progress_lock:
+        snapshot = sorted( in_flight.items() )
+        durations = list( RUN_GUARD['durations'] )
+    by_status = {}
+    for r in results:
+        by_status.setdefault( r['status'], [] ).append( r['age'] )
+    gadi_jobs.write_json( path, {
+        'part': part, 'nparts': nparts,
+        'job_id': os.environ.get( 'PBS_JOBID', '' ),
+        'host': socket.gethostname(), 'pid': os.getpid(),
+        'updated': time.time(), 'deadline': RUN_GUARD['deadline'],
+        'ages': age_loop,
+        'ok': by_status.get( 'ok', [] ), 'skipped': by_status.get( 'skipped', [] ),
+        'failed': by_status.get( 'failed', [] ), 'deferred': by_status.get( 'deferred', [] ),
+        'durations': durations,
+        # read if the job is killed before it writes its failed-ages file
+        'failed_reasons': { str(r['age']): r['detail'].split('\n')[0][:300]
+                            for r in results if r['status'] == 'failed' },
+        'in_flight': [ { 'age': age, 'started': start, 'pid': pid,
+                         'progress': latest_progress( log_path ).split( ' (' )[0] }
+                       for age, (start, log_path, pid) in snapshot ],
+        'finished': finished, 'ic_failed': ic_failed } )
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
 def status_reporter_loop( in_flight, progress_lock, results, total, start_time,
-                           stop_event, interval ):
+                           stop_event, interval, on_tick=None ):
     '''Runs in a background thread for the lifetime of the smp run
     (covering both the solo initial-condition call and the main pool),
     printing a status snapshot every 'interval' seconds until told to
@@ -208,6 +288,11 @@ def status_reporter_loop( in_flight, progress_lock, results, total, start_time,
     in 'in_flight' at the time, IC or not, get reported.'''
     while not stop_event.wait( interval ):
         print_status_block( in_flight, progress_lock, results, total, start_time )
+        if on_tick:
+            try:
+                on_tick()
+            except Exception:
+                traceback.print_exc()
     #end while
 #end function
 
@@ -352,10 +437,20 @@ def process_age( config_path, cwd, age, is_ic, control_d, overwrite,
     t0 = time.time()
 
     try:
-        if (not overwrite) and expected_outputs_present( control_d, age, is_ic ):
+        if (not overwrite) and expected_outputs_present( control_d, age, is_ic ) \
+                and age_finished_cleanly( log_path ):
             result['status'] = 'skipped'
             result['duration'] = time.time() - t0
             if verbose: print( now(), 'age %s: outputs already present, skipping' % age )
+            return result
+
+        # gadi: don't start an age that would still be running when the
+        # job's walltime runs out; the monitor resubmits the job for it
+        deadline = RUN_GUARD['deadline']
+        if deadline and time.time() + age_time_estimate() > deadline:
+            result['status'] = 'deferred'
+            result['duration'] = None
+            if verbose: print( now(), 'age %s: deferred, not enough walltime left' % age )
             return result
 
         os.makedirs( age_dir, exist_ok=True )
@@ -365,12 +460,13 @@ def process_age( config_path, cwd, age, is_ic, control_d, overwrite,
 
         if verbose: print( now(), 'age %s: starting (log: %s)' % (age, log_path) )
 
-        with progress_lock:
-            in_flight[age] = (t0, log_path)
         try:
             with open( log_path, 'w' ) as log_file:
-                proc = subprocess.run( cmd, cwd=age_dir, stdout=log_file,
-                                        stderr=subprocess.STDOUT )
+                proc = subprocess.Popen( cmd, cwd=age_dir, stdout=log_file,
+                                          stderr=subprocess.STDOUT )
+                with progress_lock:
+                    in_flight[age] = (t0, log_path, proc.pid)
+                proc.wait()
         finally:
             with progress_lock:
                 in_flight.pop( age, None )
@@ -392,6 +488,9 @@ def process_age( config_path, cwd, age, is_ic, control_d, overwrite,
         else:
             if verbose: print( now(), 'age %s: done (%s)' %
                                (age, format_duration( time.time() - t0 )) )
+            if not is_ic:
+                with progress_lock:
+                    RUN_GUARD['durations'].append( [age, time.time() - t0] )
 
     except Exception:
         result['status'] = 'failed'
@@ -440,13 +539,15 @@ def write_warnings_summary( results, warnings_log_path ):
 #====================================================================
 #====================================================================
 def report_summary( results, critical_log_path, warnings_log_path,
-                     run_start_dt, run_end_dt ):
+                     run_start_dt, run_end_dt, failed_path=None, not_run=(),
+                     not_run_reason='' ):
     '''Print, and return the process exit status for, a final summary
     of every requested age once all processing has finished.'''
 
     ok = [ r for r in results if r['status'] == 'ok' ]
     skipped = [ r for r in results if r['status'] == 'skipped' ]
     failed = [ r for r in results if r['status'] == 'failed' ]
+    deferred = [ r for r in results if r['status'] == 'deferred' ]
 
     noisy_count = write_warnings_summary( results, warnings_log_path )
 
@@ -459,11 +560,15 @@ def report_summary( results, critical_log_path, warnings_log_path,
     print( now(), '  succeeded : %d' % len(ok) )
     print( now(), '  skipped   : %d (already had valid output)' % len(skipped) )
     print( now(), '  FAILED    : %d' % len(failed) )
+    if deferred:
+        print( now(), '  deferred  : %d (not started: not enough walltime left; '
+                      'the monitor resubmits the job for them)' % len(deferred) )
 
     # ages actually processed (not skipped) have a real 'duration' -
     # surface the slowest ones, since an unusually slow age can itself
     # be a useful signal even when it didn't outright fail
-    timed = [ r for r in results if r['status'] != 'skipped' and r.get('duration') is not None ]
+    timed = [ r for r in results if r['status'] not in ('skipped', 'deferred')
+              and r.get('duration') is not None ]
     if timed:
         slowest = sorted( timed, key=lambda r: r['duration'], reverse=True )[:5]
         avg = sum( r['duration'] for r in timed ) / len(timed)
@@ -478,13 +583,32 @@ def report_summary( results, critical_log_path, warnings_log_path,
         failed_ages = sorted( (r['age'] for r in failed), reverse=True )
         print( now(), '  failed ages:', failed_ages )
         print( now(), '  see', critical_log_path, 'for the reason each one failed' )
+    if not_run:
+        print( now(), '  NOT RUN   : %d (%s)' % (len(not_run), not_run_reason) )
+
+    # failed (and never run) ages in their own file, for --only-failed
+    if failed_path:
+        entries = [ (r['age'], r['detail'].split('\n')[0]) for r in failed ]
+        entries += [ (age, 'not run: %s' % not_run_reason) for age in not_run ]
+        if entries:
+            gadi_jobs.write_age_file( failed_path, entries, [
+                'ages that failed or were not run, written %s' %
+                    run_end_dt.strftime( '%Y-%m-%d %H:%M' ),
+                'reasons in full: %s' % os.path.basename( critical_log_path ),
+                'rerun only these with: Create_History.py %s --only-failed' %
+                    os.path.basename( sys.argv[1] ) ] )
+            print( now(), '  failed ages listed in %s; rerun only them with: '
+                          'Create_History.py %s --only-failed' %
+                          (os.path.basename( failed_path ), os.path.basename( sys.argv[1] )) )
+        elif os.path.exists( failed_path ):
+            os.remove( failed_path )
 
     if noisy_count:
         print( now(), '  note: %d age(s) logged non-fatal GMT WARNING/ERROR text '
                        '(informational only) - see %s' % (noisy_count, warnings_log_path) )
     print( now(), '=' * 70 )
 
-    return 1 if failed else 0
+    return 1 if (failed or not_run) else 0
 #end function
 
 #====================================================================
@@ -530,7 +654,8 @@ def all_run_logs( cwd ):
     '''Every current (not yet archived) run-level log, from smp and gadi
     runs alike.'''
     names = []
-    for filename in (CRITICAL_LOG_FILENAME, WARNINGS_LOG_FILENAME):
+    for filename in (CRITICAL_LOG_FILENAME, WARNINGS_LOG_FILENAME,
+                     gadi_jobs.FAILED_AGES_FILENAME):
         stem, ext = os.path.splitext( filename )
         names.append( filename )
         for path in glob.glob( os.path.join( cwd, stem + '.part*' + ext ) ):
@@ -543,7 +668,55 @@ def all_run_logs( cwd ):
 #====================================================================
 #====================================================================
 #====================================================================
-def submit_gadi_jobs( control_d, config_path, cwd, age_loop, accept_missing ):
+def storage_needed( paths ):
+    '''The '-l storage' entries (e.g. gdata/ab12, scratch/ab12) that a
+    job needs to see every one of the given absolute paths.'''
+    needed = set()
+    for path in paths:
+        m = re.match( r'^/(g/data|scratch)/([^/]+)', str(path) )
+        if m:
+            needed.add( '%s/%s' % ('gdata' if m.group(1) == 'g/data' else 'scratch',
+                                   m.group(2)) )
+    return needed
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def storage_problems( control_d, config_path, cwd, env_setup ):
+    '''Check that '-l storage' covers every /g/data and /scratch path the
+    jobs use: the code, python and gmt, the run directory, the config,
+    and every path in the .cfg and geodynamic_framework_defaults.conf.
+    A job cannot see storage it did not request, so a missing entry
+    makes every age fail, after the jobs have waited in the queue.'''
+
+    paths = [ config_path, cwd, os.path.abspath( __file__ ), sys.executable ]
+    if env_setup:
+        paths.append( os.path.abspath( str(env_setup) ) )
+    gmt = shutil.which( 'gmt' )
+    if gmt: paths.append( gmt )
+    paths += [ v for v in control_d.values() if isinstance( v, str ) ]
+    defaults_conf = os.path.join( cwd, 'geodynamic_framework_defaults.conf' )
+    if os.path.isfile( defaults_conf ):
+        with open( defaults_conf ) as f:
+            for line in f:
+                if '=' in line and not line.lstrip().startswith('#'):
+                    paths.append( line.split('=', 1)[1].split(';')[0].strip() )
+
+    requested = set( s.strip().lower() for s in
+                     str( control_d.get('storage', '') ).split('+') if s.strip() )
+    missing = sorted( storage_needed( paths ) - requested )
+    if missing:
+        return [ "'storage' must also include: %s  (e.g. storage = %s)" %
+                 ( ', '.join(missing), '+'.join( sorted( requested | set(missing) ) ) ) ]
+    return []
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def submit_gadi_jobs( control_d, config_path, cwd, age_loop, accept_missing,
+                      ages_file=None ):
     '''Split the ages over 'njobs' single-node PBS jobs and submit them.
     Each job runs this script again with --chunk, which processes it the
     same way as an smp run.'''
@@ -568,6 +741,10 @@ def submit_gadi_jobs( control_d, config_path, cwd, age_loop, accept_missing ):
                          "more than one node (48 on normal, 104 on normalsr)" )
     if env_setup and not os.path.isfile( str(env_setup) ):
         problems.append( "env_setup file not found: %s" % env_setup )
+    problems += storage_problems( control_d, config_path, cwd, env_setup )
+    plan_problems, plan_notes = gadi_jobs.check_walltime_plan(
+        control_d, len(age_loop), min( njobs, len(age_loop) ) or 1, max( ncpus, 1 ) )
+    problems += plan_problems
     if problems:
         print( now(), 'CRITICAL: cannot submit gadi jobs:' )
         for p in problems:
@@ -589,6 +766,7 @@ def submit_gadi_jobs( control_d, config_path, cwd, age_loop, accept_missing ):
     # no point submitting jobs with nothing to do
     njobs = min( njobs, len(age_loop) )
 
+    job_ids = []
     for part in range( njobs ):
         script = 'gadi_part%d.pbs' % part
         lines = [ '#!/bin/bash',
@@ -613,20 +791,38 @@ def submit_gadi_jobs( control_d, config_path, cwd, age_loop, accept_missing ):
                   # starting a thread per core inside every worker
                   'export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1',
                   'export PATH=%s:$PATH' % shlex.quote( path ),
-                  'Create_History.py %s --chunk %d/%d' %
+                  # CH_RESUME is set by the monitor when it resubmits
+                  'Create_History.py %s --chunk %d/%d${CH_RESUME:+ --resume}' %
                       (shlex.quote( config_path ), part, njobs) ]
         if accept_missing: lines[-1] += ' --accept-missing'
+        if ages_file: lines[-1] += ' --ages-file %s' % shlex.quote( ages_file )
         with open( os.path.join( cwd, script ), 'w' ) as f:
             f.write( '\n'.join( lines ) + '\n' )
 
         if verbose: print( now(), 'qsub', script )
-        if subprocess.call( ['qsub', script], cwd=cwd ) != 0:
-            print( now(), 'CRITICAL: qsub failed for %s - %d of %d jobs were submitted' %
-                   (script, part, njobs) )
+        job_id = gadi_jobs.qsub( cwd, script )
+        if not job_id:
+            print( now(), 'CRITICAL: qsub failed for %s - %d of %d jobs were submitted: %s' %
+                   (script, part, njobs, ' '.join( job_ids )) )
+            # keep the ones that were submitted, so --status/--stop see them
+            if job_ids:
+                gadi_jobs.record_submission( cwd, control_d, config_path, job_ids )
             sys.exit(1)
+        print( now(), '  job id:', job_id )
+        job_ids.append( job_id )
+
+    gadi_jobs.record_submission( cwd, control_d, config_path, job_ids )
 
     print( now(), 'submitted %d job(s) of %d core(s) for %d age(s), each with '
                   'mem=%dGB walltime=%s' % (njobs, ncpus, len(age_loop), mem, walltime) )
+    for note in plan_notes:
+        print( now(), note )
+    cfg = shlex.quote( os.path.relpath( config_path, cwd ) )
+    print( now(), 'next, from this directory:' )
+    print( now(), '  Create_History.py %s --monitor   (in a persistent session: '
+                  'resubmits jobs that run out of walltime, emails status)' % cfg )
+    print( now(), '  Create_History.py %s --status    progress, job ids, time left' % cfg )
+    print( now(), '  Create_History.py %s --stop      cancel every job' % cfg )
 #end function
 
 #====================================================================
@@ -888,6 +1084,10 @@ def main():
     config_filename = sys.argv[1]
     control_d = Core_Util.parse_configuration_file( config_filename )
     
+    # gadi: --status, --stop, --monitor, --test-email (see gadi_jobs.py)
+    if gadi_jobs.command( os.getcwd(), control_d, sys.argv ):
+        return
+
     # read job settings
     control_d['serial'] = isSerial(control_d)
 
@@ -921,6 +1121,11 @@ def main():
     # without reprocessing everything from scratch
     overwrite_existing = control_d.get('OVERWRITE_EXISTING', True)
 
+    # --resume: set when the gadi monitor resubmits a job, to carry on
+    # where the previous job stopped
+    if '--resume' in sys.argv:
+        overwrite_existing = False
+
     config_path = os.path.abspath( config_filename )
 
     job = control_d['job']
@@ -936,6 +1141,55 @@ def main():
     if chunk:
         critical_name = part_filename( critical_name, chunk[0] )
         warnings_name = part_filename( warnings_name, chunk[0] )
+
+    # gadi: refuse while the previous submission's jobs still run, before
+    # anything below renames the logs they are writing
+    if job == 'gadi' and not chunk:
+        active = gadi_jobs.active_jobs( os.getcwd() )
+        if active:
+            print( now(), 'CRITICAL: %d job(s) from the previous submission are still '
+                          'queued or running: %s' % (len(active),
+                          ' '.join( job_id for _, job_id in active )) )
+            print( now(), 'wait for them to finish, or stop them with: '
+                          'Create_History.py %s --stop' % config_filename )
+            sys.exit(1)
+
+    # --only-failed: rerun just the ages in failed_ages.txt. The list is
+    # copied to rerun_ages-<time>.txt (the gadi jobs read that copy, as
+    # failed_ages.txt is archived below). --ages-file: any such list.
+    ages_file = None
+    if '--only-failed' in sys.argv and not chunk:
+        if job == 'gadi':
+            gadi_jobs.write_failed_summary( os.getcwd(), os.path.basename( config_filename ) )
+        failed_file = os.path.join( os.getcwd(), gadi_jobs.FAILED_AGES_FILENAME )
+        if not os.path.isfile( failed_file ) or not gadi_jobs.read_age_file( failed_file ):
+            print( now(), 'no failed ages recorded in %s - nothing to rerun' % failed_file )
+            sys.exit(0)
+        ages_file = os.path.join( os.getcwd(), 'rerun_ages-%s.txt' %
+                                  datetime.datetime.now().strftime( '%Y%m%d_%H%M%S' ) )
+        shutil.copy( failed_file, ages_file )
+    elif '--ages-file' in sys.argv:
+        ages_file = os.path.abspath( sys.argv[sys.argv.index('--ages-file')+1] )
+    if ages_file:
+        wanted = set( age for age, _ in gadi_jobs.read_age_file( ages_file ) )
+        unknown = sorted( wanted - set( age_loop ), reverse=True )
+        if unknown:
+            print( now(), 'CRITICAL: ages in %s are not in this configuration\'s '
+                          'age range: %s' % (ages_file, unknown) )
+            sys.exit(1)
+        # the initial condition belongs to the oldest age of the full run:
+        # build it only if that age is being rerun
+        if oldest_age not in wanted:
+            control_d['OUTPUT_TEMP_IC'] = False
+            control_d['OUTPUT_TRAC_IC'] = False
+        age_loop = [ age for age in age_loop if age in wanted ]
+        oldest_age = age_loop[0]
+        # these ages failed, so rebuild them - unless this is a gadi job
+        # carrying on after a resubmission
+        if '--resume' not in sys.argv:
+            overwrite_existing = True
+        print( now(), 'rerunning %d age(s) from %s: %s' %
+               (len(age_loop), os.path.basename( ages_file ), age_loop) )
 
     # move aside the previous run's logs before anything can fail, so
     # stale errors are never mistaken for this run's. A gadi job only
@@ -963,6 +1217,16 @@ def main():
             control_d['OUTPUT_TEMP_IC'] = False
             control_d['OUTPUT_TRAC_IC'] = False
 
+        # stop starting ages 'walltime_margin_minutes' before the walltime
+        # ends, leaving time to finish cleanly and write the summary
+        margin = 60 * float( control_d.get('walltime_margin_minutes', 15) )
+        RUN_GUARD['deadline'] = time.time() + \
+            gadi_jobs.parse_walltime( control_d.get('walltime', '10:00:00') ) - margin
+        # a resubmitted job knows from the start how long ages take
+        previous = gadi_jobs.read_json( gadi_jobs.progress_path( os.getcwd(), part ) )
+        if previous:
+            RUN_GUARD['durations'] = previous.get( 'durations', [] )
+
     # check every age's input files before any processing starts
     ic_requested = bool( control_d.get('OUTPUT_TEMP_IC') or control_d.get('OUTPUT_TRAC_IC') )
     missing, optional = find_missing_inputs( control_d, os.getcwd(), age_loop,
@@ -980,7 +1244,7 @@ def main():
     # gadi: submit the jobs from the login node ...
     if job == 'gadi' and not chunk:
         submit_gadi_jobs( control_d, config_path, os.getcwd(), age_loop,
-                          bool(missing) )
+                          bool(missing), ages_file )
         return
 
     # smp and serial branch (also used inside each gadi job)
@@ -988,6 +1252,8 @@ def main():
         serial = control_d['serial']
         cwd = os.getcwd()
         critical_log_path = os.path.join( cwd, critical_name )
+        failed_path = gadi_jobs.failed_part_path( cwd, chunk[0] ) if chunk else \
+                      os.path.join( cwd, gadi_jobs.FAILED_AGES_FILENAME )
         warnings_log_path = os.path.join( cwd, warnings_name )
         log_lock = Lock()
         progress_lock = Lock()
@@ -1008,9 +1274,17 @@ def main():
         total_ages = len( age_loop )
         status_interval = 60 # seconds
         stop_status = Event()
+        on_tick = None
+        if chunk:
+            progress_file = gadi_jobs.progress_path( cwd, chunk[0] )
+            def on_tick( **flags ):
+                write_progress( progress_file, chunk[0], chunk[1], age_loop,
+                                results, in_flight, progress_lock, **flags )
+            on_tick()
         status_thread = Thread( target=status_reporter_loop,
                                  args=(in_flight, progress_lock, results, total_ages,
-                                       start_time, stop_status, status_interval) )
+                                       start_time, stop_status, status_interval,
+                                       on_tick) )
         status_thread.daemon = True
         status_thread.start()
 
@@ -1046,13 +1320,16 @@ def main():
 
             if ic_result['status'] == 'failed':
                 stop_status_reporter()
+                if on_tick: on_tick( finished=True, ic_failed=True )
                 print( now(), '=' * 70 )
                 print( now(), 'CRITICAL: initial-condition age %s FAILED - aborting the '
                                'rest of this run.' % oldest_age )
                 print( now(), 'CRITICAL:', ic_result['detail'] )
                 print( now(), '=' * 70 )
                 sys.exit( report_summary( results, critical_log_path, warnings_log_path,
-                                           run_start_dt, datetime.datetime.now() ) )
+                                           run_start_dt, datetime.datetime.now(),
+                                           failed_path, age_loop[1:],
+                                           'initial condition (age %s) failed' % oldest_age ) )
             #end if
 
             remaining_ages = age_loop[1:]
@@ -1089,8 +1366,9 @@ def main():
         #end if
 
         stop_status_reporter()
+        if on_tick: on_tick( finished=True )
         sys.exit( report_summary( results, critical_log_path, warnings_log_path,
-                                   run_start_dt, datetime.datetime.now() ) )
+                                   run_start_dt, datetime.datetime.now(), failed_path ) )
     # parallel branch
     else:
 
@@ -1420,7 +1698,11 @@ nproc = 1 ; -1 to use all available procs.
 # project = ab12
 # storage = gdata/ab12+scratch/ab12
 # queue = normal
-# notify_email = you@example.org ; optional: mail when a job begins, ends, aborts
+# notify_email = you@example.org ; optional: PBS mail per job, and the monitor's status emails
+# status_email_hours = 2 ; how often the monitor emails a status report
+# est_hours_per_age = 1.5 ; optional: checks at submission whether walltime is enough
+# walltime_margin_minutes = 15 ; a job starts no age that would end within this of its walltime
+# max_resubmits = 20 ; per job, by the monitor
 # (also set 'mem' and 'walltime' below: for gadi, mem = 190 per full node)
 # env_setup = /g/data/ab12/env.sh ; sourced by each job to set up python and gmt
 
