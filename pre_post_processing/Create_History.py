@@ -21,7 +21,7 @@
  processor OR the parallel infrastructure of CITerra.'''
 #=====================================================================
 #=====================================================================
-import datetime, glob, os, shutil, subprocess, sys, time, multiprocessing, traceback
+import datetime, glob, os, shlex, shutil, subprocess, sys, time, multiprocessing, traceback
 import Core_Util
 from Core_Util import now
 from subprocess import PIPE, Popen
@@ -425,7 +425,9 @@ def write_warnings_summary( results, warnings_log_path ):
     with open( warnings_log_path, 'w' ) as f:
         f.write( '# informational only - NOT failures. GMT routinely prints\n' )
         f.write( '# WARNING/ERROR text for conditions that are not fatal. Real\n' )
-        f.write( '# failures are reported separately in %s\n' % CRITICAL_LOG_FILENAME )
+        f.write( '# failures are reported separately in %s\n' %
+                 os.path.basename( warnings_log_path ).replace(
+                     'warnings_summary', 'critical_errors' ) )
         f.write( '#\n' )
         f.write( '# age  warning_lines  error_lines\n' )
         for r in sorted( noisy, key=lambda r: r['age'], reverse=True ):
@@ -488,14 +490,13 @@ def report_summary( results, critical_log_path, warnings_log_path,
 #====================================================================
 #====================================================================
 #====================================================================
-def archive_old_logs( cwd ):
+def archive_old_logs( cwd, filenames ):
     '''Rename the run-level logs left by a previous run to
     '<name>-old-<YYYYMMDD_HHMMSS>.log', so that whatever
-    critical_errors.log and warnings_summary.log exist afterwards belong
-    to the current run only. The date is when the old log was last
+    of the given logs exist afterwards belong to the current run only. The date is when the old log was last
     written, i.e. it identifies the run that produced it.'''
 
-    for filename in (CRITICAL_LOG_FILENAME, WARNINGS_LOG_FILENAME):
+    for filename in filenames:
         path = os.path.join( cwd, filename )
         if not os.path.isfile( path ):
             continue
@@ -510,6 +511,122 @@ def archive_old_logs( cwd ):
             count += 1
         os.rename( path, old_path )
         print( now(), 'moved previous %s to %s' % (filename, os.path.basename( old_path )) )
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def part_filename( filename, part ):
+    '''critical_errors.log -> critical_errors.part3.log. Each gadi job
+    has its own logs, since all jobs share one working directory.'''
+    stem, ext = os.path.splitext( filename )
+    return '%s.part%d%s' % (stem, part, ext)
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def all_run_logs( cwd ):
+    '''Every current (not yet archived) run-level log, from smp and gadi
+    runs alike.'''
+    names = []
+    for filename in (CRITICAL_LOG_FILENAME, WARNINGS_LOG_FILENAME):
+        stem, ext = os.path.splitext( filename )
+        names.append( filename )
+        for path in glob.glob( os.path.join( cwd, stem + '.part*' + ext ) ):
+            name = os.path.basename( path )
+            if '-old-' not in name:
+                names.append( name )
+    return names
+#end function
+
+#====================================================================
+#====================================================================
+#====================================================================
+def submit_gadi_jobs( control_d, config_path, cwd, age_loop, accept_missing ):
+    '''Split the ages over 'njobs' single-node PBS jobs and submit them.
+    Each job runs this script again with --chunk, which processes it the
+    same way as an smp run.'''
+
+    njobs = int( control_d.get('njobs', 1) )
+    ncpus = int( control_d.get('nproc', 48) )
+    queue = str( control_d.get('queue', 'normal') )
+    mem = int( control_d.get('mem', 190) )
+    walltime = str( control_d.get('walltime', '10:00:00') )
+    jobname = str( control_d.get('jobname', 'mkhist') )
+    env_setup = control_d.get('env_setup')
+
+    problems = []
+    for key in ('project', 'storage'):
+        if not control_d.get(key):
+            problems.append( "'%s' is not set in the configuration file" % key )
+    if njobs < 1:
+        problems.append( "'njobs' must be at least 1" )
+    node_cores = { 'normal': 48, 'normalsr': 104 }.get( queue )
+    if ncpus < 1 or (node_cores and ncpus > node_cores):
+        problems.append( "'nproc' is the cores per job: it must be positive and no "
+                         "more than one node (48 on normal, 104 on normalsr)" )
+    if env_setup and not os.path.isfile( str(env_setup) ):
+        problems.append( "env_setup file not found: %s" % env_setup )
+    if problems:
+        print( now(), 'CRITICAL: cannot submit gadi jobs:' )
+        for p in problems:
+            print( now(), ' -', p )
+        sys.exit(1)
+
+    script_dir = os.path.dirname( os.path.abspath( __file__ ) )
+    if env_setup:
+        setup = 'source %s' % shlex.quote( os.path.abspath( str(env_setup) ) )
+        path = script_dir
+    else:
+        # use the python and gmt found at submission time
+        setup = ''
+        bin_dirs = [ script_dir, os.path.dirname( sys.executable ) ]
+        gmt = shutil.which( 'gmt' )
+        if gmt: bin_dirs.append( os.path.dirname( gmt ) )
+        path = ':'.join( dict.fromkeys( bin_dirs ) )
+
+    # no point submitting jobs with nothing to do
+    njobs = min( njobs, len(age_loop) )
+
+    for part in range( njobs ):
+        script = 'gadi_part%d.pbs' % part
+        lines = [ '#!/bin/bash',
+                  '#PBS -N %s_%d' % (jobname, part),
+                  '#PBS -P %s' % control_d['project'],
+                  '#PBS -q %s' % queue,
+                  '#PBS -l ncpus=%d' % ncpus,
+                  '#PBS -l mem=%dGB' % mem,
+                  '#PBS -l walltime=%s' % walltime,
+                  '#PBS -l storage=%s' % control_d['storage'],
+                  '#PBS -l wd',
+                  '#PBS -j oe',
+                  '#PBS -r y' ]
+        # 'notify_email', not 'email': example configs already set 'email'
+        # to someone else's address for the old cluster modes
+        if control_d.get('notify_email'):
+            lines += [ '#PBS -M %s' % control_d['notify_email'],
+                       '#PBS -m bae' ]
+        lines += [ '',
+                  setup,
+                  # ages are the unit of parallelism: stop numpy/scipy
+                  # starting a thread per core inside every worker
+                  'export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1',
+                  'export PATH=%s:$PATH' % shlex.quote( path ),
+                  'Create_History.py %s --chunk %d/%d' %
+                      (shlex.quote( config_path ), part, njobs) ]
+        if accept_missing: lines[-1] += ' --accept-missing'
+        with open( os.path.join( cwd, script ), 'w' ) as f:
+            f.write( '\n'.join( lines ) + '\n' )
+
+        if verbose: print( now(), 'qsub', script )
+        if subprocess.call( ['qsub', script], cwd=cwd ) != 0:
+            print( now(), 'CRITICAL: qsub failed for %s - %d of %d jobs were submitted' %
+                   (script, part, njobs) )
+            sys.exit(1)
+
+    print( now(), 'submitted %d job(s) of %d core(s) for %d age(s), each with '
+                  'mem=%dGB walltime=%s' % (njobs, ncpus, len(age_loop), mem, walltime) )
 #end function
 
 #====================================================================
@@ -713,7 +830,8 @@ def format_missing_report( found, max_files=5 ):
 #====================================================================
 #====================================================================
 #====================================================================
-def confirm_missing_inputs( missing, optional, cwd ):
+def confirm_missing_inputs( missing, optional, cwd,
+                            report_name=MISSING_REPORT_FILENAME, accept=False ):
     """Report missing input files and, if any are required, ask before
     going on.  Returns True to proceed.  With no terminal to answer
     from (nohup with redirected input, batch jobs) the answer is no."""
@@ -722,7 +840,7 @@ def confirm_missing_inputs( missing, optional, cwd ):
         print( now(), 'input file check passed' )
         return True
 
-    report_path = os.path.join( cwd, MISSING_REPORT_FILENAME )
+    report_path = os.path.join( cwd, report_name )
     with open( report_path, 'w' ) as f:
         for title, found in (('REQUIRED', missing), ('OPTIONAL', optional)):
             if found:
@@ -741,6 +859,9 @@ def confirm_missing_inputs( missing, optional, cwd ):
     print( now(), 'full list:', report_path )
     print( now(), 'ages with missing files will FAIL (if the initial-condition '
                   'age fails, the whole run stops)' )
+
+    if accept:
+        return True
 
     if not sys.stdin.isatty():
         print( now(), 'CRITICAL: no terminal to confirm on - aborting' )
@@ -804,9 +925,23 @@ def main():
 
     job = control_d['job']
 
+    # '--chunk i/n' is set by submit_gadi_jobs: this is job i of n
+    chunk = None
+    if '--chunk' in sys.argv:
+        chunk = tuple( int(v) for v in
+                       sys.argv[sys.argv.index('--chunk')+1].split('/') )
+
+    critical_name = CRITICAL_LOG_FILENAME
+    warnings_name = WARNINGS_LOG_FILENAME
+    if chunk:
+        critical_name = part_filename( critical_name, chunk[0] )
+        warnings_name = part_filename( warnings_name, chunk[0] )
+
     # move aside the previous run's logs before anything can fail, so
-    # stale errors are never mistaken for this run's
-    archive_old_logs( os.getcwd() )
+    # stale errors are never mistaken for this run's. A gadi job only
+    # touches its own logs, as other jobs may already be writing theirs
+    archive_old_logs( os.getcwd(), [critical_name, warnings_name] if chunk
+                                   else all_run_logs( os.getcwd() ) )
 
     # fail fast with one clear message rather than letting every
     # worker discover (and separately report) the same broken config
@@ -817,19 +952,43 @@ def main():
             print( now(), ' -', p )
         sys.exit(1)
 
+    # inside a gadi job, take every n-th age
+    if chunk:
+        part, nparts = chunk
+        age_loop = age_loop[part::nparts]
+        oldest_age = age_loop[0]
+        # only part 0 holds the oldest age, so only it may build the
+        # initial condition
+        if part != 0:
+            control_d['OUTPUT_TEMP_IC'] = False
+            control_d['OUTPUT_TRAC_IC'] = False
+
     # check every age's input files before any processing starts
     ic_requested = bool( control_d.get('OUTPUT_TEMP_IC') or control_d.get('OUTPUT_TRAC_IC') )
     missing, optional = find_missing_inputs( control_d, os.getcwd(), age_loop,
                                              ic_requested, overwrite_existing )
-    if not confirm_missing_inputs( missing, optional, os.getcwd() ):
+    report_name = MISSING_REPORT_FILENAME
+    if chunk:
+        report_name = part_filename( report_name, chunk[0] )
+    # '--accept-missing': the user already answered yes when submitting,
+    # and a batch job has no terminal to ask again on
+    accept = '--accept-missing' in sys.argv
+    if not confirm_missing_inputs( missing, optional, os.getcwd(),
+                                   report_name, accept ):
         sys.exit(1)
 
-    # smp and serial branch
-    if (job=='smp'):
+    # gadi: submit the jobs from the login node ...
+    if job == 'gadi' and not chunk:
+        submit_gadi_jobs( control_d, config_path, os.getcwd(), age_loop,
+                          bool(missing) )
+        return
+
+    # smp and serial branch (also used inside each gadi job)
+    if job in ('smp', 'gadi'):
         serial = control_d['serial']
         cwd = os.getcwd()
-        critical_log_path = os.path.join( cwd, CRITICAL_LOG_FILENAME )
-        warnings_log_path = os.path.join( cwd, WARNINGS_LOG_FILENAME )
+        critical_log_path = os.path.join( cwd, critical_name )
+        warnings_log_path = os.path.join( cwd, warnings_name )
         log_lock = Lock()
         progress_lock = Lock()
         in_flight = {} # age -> (start_time, log_path), only while actually running
@@ -1249,14 +1408,25 @@ def make_example_config_file():
 # N.B., keeping with python convention you must capitalize
 # True and False for Booleans!
 
-job = smp ; options are 'smp' or 'cluster' or 'raijin' or 'baloo'.
+job = smp ; options are 'smp' or 'gadi' or 'cluster' or 'raijin' or 'baloo'.
 nproc = 1 ; -1 to use all available procs.
 # For 'smp', 'nproc'=1 is the serial case.
 # For 'cluster' or 'raijin' or 'baloo', 'nproc' is ignored.
+# For 'gadi', 'nproc' is the cores per job (48 is a full 'normal' node).
+
+# for 'gadi' only (NCI): run Create_History.py on a login node and it
+# submits 'njobs' jobs, together using njobs*nproc cores
+# njobs = 8
+# project = ab12
+# storage = gdata/ab12+scratch/ab12
+# queue = normal
+# notify_email = you@example.org ; optional: mail when a job begins, ends, aborts
+# (also set 'mem' and 'walltime' below: for gadi, mem = 190 per full node)
+# env_setup = /g/data/ab12/env.sh ; sourced by each job to set up python and gmt
 
 jobname = mkhist ; for cluster or raijin or baloo  job only
-walltime = 3:00:00 ; for cluster or raijin  or baloo job only
-mem = 8 ; (in GB) for raijin job only 
+walltime = 3:00:00 ; for cluster, raijin, baloo or gadi jobs
+mem = 8 ; (in GB) for raijin or gadi jobs; gadi: per job, e.g. 190 
 ppn = 16 ; for baloo job only
 email = rezg@statoil.com ; for raijin  or baloo job only
 age_start = 1

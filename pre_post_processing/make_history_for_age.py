@@ -3775,6 +3775,10 @@ def isSerial(control_d):
         elif((control_d['nproc']==-1) and \
              (int(multiprocessing.cpu_count())==1)): result = True;
         else: result = False;
+    elif (control_d['job']=='gadi'):
+        # never serial: jobs share a working directory, and serial mode
+        # would make them all write to the same intermediate grid_dir
+        result = False;
     elif (control_d['job']=='cluster'):
         result = False;
     elif (control_d['job']=='raijin'):
