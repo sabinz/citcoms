@@ -1827,12 +1827,9 @@ LM_advection = 3.0 ; non-dim factor
 vertical_slab_depth = 660.0 ; depth at which to make slabs vertical
 
 # scales the slab's thermal anomaly (colder slab reduces slab
-# break-off). Despite the name, this is NOT gated by
-# BUILD_WEAK_INTERFACE below - it is read unconditionally in the core
-# slab temperature construction (Core_Util.make_slab_temperature_xyz)
-# whenever BUILD_SLAB is True, so it is required regardless of the
-# weak-interface toggle. 1.0 reproduces the original (pre-this-factor)
-# behaviour; lower values make the slab colder.
+# break-off). Only used when BUILD_WEAK_INTERFACE (below) is True;
+# otherwise the default slab thermal structure is used. 1.0 is the same
+# as the default; higher values make the slab colder.
 SLAB_STRENGTH_FACTOR = 1.0
 
 # GPML_HEADER must be True for subduction initiation
@@ -1855,13 +1852,13 @@ ltbl_age = 300.0 ; age (Ma) of tbl
 
 # weak interface along the top of the subducting slab - a newer,
 # less-documented feature. Defaults to off; the two parameters below
-# are only read at all when this is True, and are conservative
-# placeholders (not verified physically-motivated defaults) - treat
+# (and SLAB_STRENGTH_FACTOR above) are only used when this is True, and
+# are placeholders (not verified physically-motivated defaults) - treat
 # them as "must be set deliberately before turning this on", not as
 # tuned values.
 BUILD_WEAK_INTERFACE = False ; weak interface along top of slab
 MAX_DEPTH_WEAK_INTERFACE = 300.0 ; km - placeholder, verify before enabling
-WEAK_INTERFACE_TEMP_CAP = 1.0 ; mantle temperature is divided by this factor - placeholder, verify before enabling
+WEAK_INTERFACE_TEMP_CAP = 1.0 ; slab and weak interface temperatures are capped at T_mantle*(1 + 1/cap) - placeholder, verify before enabling
 
 # thermal blobs
 BUILD_BLOB = False ; thermal blobs

@@ -391,12 +391,18 @@ def build_slab_temperature( master, kk, mantle_xyzs ):
             if verbose: print( now(), cmd )
             subprocess.call( cmd, shell=True )
     
-    Weak_interface_cap = control_d['WEAK_INTERFACE_TEMP_CAP'] # Temperature of mantle is divided by the factor = WEAK_INTERFACE_TEMP_CAP
-    weak_interface_temperature = str(float(temperature_mantle) + float(temperature_mantle)/float(Weak_interface_cap))
+    # upper limit of the slab temperature grids: the mantle temperature,
+    # raised by the factor (1 + 1/WEAK_INTERFACE_TEMP_CAP) only when the
+    # weak interface is built
+    if control_d['BUILD_WEAK_INTERFACE']:
+        Weak_interface_cap = control_d['WEAK_INTERFACE_TEMP_CAP']
+        slab_temperature_max = str(float(temperature_mantle) + float(temperature_mantle)/float(Weak_interface_cap))
+    else:
+        slab_temperature_max = temperature_mantle
     # merge data with background and make grids
     slab_grids = []
     grd_mins = ( temperature_min, stencil_min )
-    grd_maxs = ( weak_interface_temperature, stencil_max )
+    grd_maxs = ( slab_temperature_max, stencil_max )
     filters = ( filter_width, stencil_filter_width )
     for nn, slab_xyz in enumerate( slab_xyzs ):
         cmd = 'cat ' + mantle_xyzs[nn] + ' >> ' + slab_xyz
